@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        rust: ["1.91.0", stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
+      - run: cargo +${{ matrix.rust }} test --locked --all-targets
+      - if: matrix.rust == 'stable'
+        run: |
+          rustup component add --toolchain stable clippy
+          cargo +stable clippy --locked --all-targets -- -D warnings

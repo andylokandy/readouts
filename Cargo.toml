@@ -1,0 +1,30 @@
+[package]
+name = "readouts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+description = "Periodic state collection and atomic counters for Rust applications."
+repository = "https://github.com/andylokandy/readouts"
+license = "Apache-2.0"
+keywords = ["statistics", "counter", "gauge", "monitoring", "tokio"]
+categories = ["asynchronous", "development-tools::debugging"]
+
+[dependencies]
+tokio = { version = "1.53.3", default-features = false, features = [
+    "macros",
+    "rt",
+    "sync",
+    "time",
+] }
+
+[dev-dependencies]
+tokio = { version = "1.53.3", default-features = false, features = ["test-util"] }
+
+[lints.rust]
+unknown_lints = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+allow_attributes = "deny"
+dbg_macro = "deny"
