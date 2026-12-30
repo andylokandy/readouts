@@ -15,320 +15,141 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicI64;
+use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
-use tokio::runtime::Handle as RuntimeHandle;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
-use tokio::time::MissedTickBehavior;
+static SHARD_COUNT: LazyLock<usize> =
+    LazyLock::new(|| thread::available_parallelism().map_or(1, |n| n.get()));
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
-    message: String,
+#[repr(align(64))]
+struct Shard(AtomicU64);
+
+pub struct Counter {
+    base: u64,
+    shards: OnceLock<Box<[Shard]>>,
 }
 
-impl Error {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
+impl Default for Counter {
+    fn default() -> Self {
+        Self::new()
     }
 }
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Error {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tick {
-    pub elapsed: Duration,
-    pub since_start: Duration,
-    pub sequence: u64,
-    pub is_final: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct Counter(AtomicU64);
 
 impl Counter {
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self {
+            base: 0,
+            shards: OnceLock::new(),
+        }
     }
 
     #[inline]
     pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.add(1);
     }
 
     #[inline]
     pub fn add(&self, n: u64) {
-        self.0.fetch_add(n, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+
+        thread_local! {
+            static SLOT: usize = {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed) % *SHARD_COUNT
+            };
+        }
+        let shards = self.shards.get_or_init(|| {
+            (0..*SHARD_COUNT)
+                .map(|_| Shard(AtomicU64::new(0)))
+                .collect()
+        });
+        SLOT.with(|&slot| shards[slot].0.fetch_add(n, Ordering::Relaxed));
     }
 
-    #[inline]
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        let Some(shards) = self.shards.get() else {
+            return self.base;
+        };
+        shards.iter().fold(self.base, |sum, shard| {
+            sum.wrapping_add(shard.0.load(Ordering::Relaxed))
+        })
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Gauge(AtomicI64);
-
-impl Gauge {
-    pub const fn new(value: i64) -> Self {
-        Self(AtomicI64::new(value))
-    }
-
+impl Clone for Counter {
     #[inline]
-    pub fn set(&self, value: i64) {
-        self.0.store(value, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn dec(&self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn add(&self, delta: i64) {
-        self.0.fetch_add(delta, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn sub(&self, delta: i64) {
-        self.0.fetch_sub(delta, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn get(&self) -> i64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Delta {
-    last: u64,
-}
-
-impl Delta {
-    pub const fn new() -> Self {
-        Self { last: 0 }
-    }
-
-    pub fn from_counter(counter: &Counter) -> Self {
+    fn clone(&self) -> Self {
         Self {
-            last: counter.get(),
+            base: self.get(),
+            ..Self::new()
         }
     }
+}
 
+impl From<Counter> for u64 {
     #[inline]
-    pub fn sample(&mut self, counter: &Counter) -> u64 {
-        let current = counter.get();
-        let diff = current.wrapping_sub(self.last);
-        self.last = current;
-        diff
+    fn from(counter: Counter) -> Self {
+        counter.get()
+    }
+}
+
+impl fmt::Debug for Counter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Counter").field(&self.get()).finish()
     }
 }
 
 #[derive(Debug)]
-#[must_use = "dropping the task stops periodic collection"]
-pub struct Task {
-    stop: oneshot::Sender<()>,
-    join: JoinHandle<()>,
+pub struct Sampler<T> {
+    last: Option<(Instant, T)>,
 }
 
-impl Task {
-    pub async fn shutdown(self) -> Result<(), Error> {
-        let _ = self.stop.send(());
-        self.join
-            .await
-            .map_err(|err| Error::new(format!("readout task failed: {err}")))
+impl<T> Default for Sampler<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-pub fn every(period: Duration, capture: impl FnMut(Tick) + Send + 'static) -> Result<Task, Error> {
-    every_on(&current_runtime()?, period, capture)
-}
-
-fn current_runtime() -> Result<RuntimeHandle, Error> {
-    RuntimeHandle::try_current()
-        .map_err(|err| Error::new(format!("no current Tokio runtime: {err}")))
-}
-
-pub fn every_on(
-    handle: &RuntimeHandle,
-    period: Duration,
-    mut capture: impl FnMut(Tick) + Send + 'static,
-) -> Result<Task, Error> {
-    if period.is_zero() {
-        return Err(Error::new("readout period must be greater than zero"));
+impl<T> Sampler<T> {
+    pub const fn new() -> Self {
+        Self { last: None }
     }
-    let started = Instant::now();
-    let Some(first) = started.checked_add(period) else {
-        return Err(Error::new(
-            "readout period exceeds representable Instant range",
-        ));
-    };
-    let (stop, mut shutdown) = oneshot::channel();
-    let join = handle.spawn(async move {
-        let mut last = started;
-        let mut sequence = 0u64;
-        let mut interval = tokio::time::interval_at(first, period);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            let is_final = tokio::select! {
-                biased;
-                result = &mut shutdown => {
-                    if result.is_err() {
-                        return;
-                    }
-                    true
-                }
-                _ = interval.tick() => false,
-            };
-            let now = Instant::now();
-            sequence = sequence.saturating_add(1);
-            capture(Tick {
-                elapsed: now.saturating_duration_since(last),
-                since_start: now.saturating_duration_since(started),
-                sequence,
-                is_final,
-            });
-            if is_final {
-                return;
-            }
-            last = now;
-        }
-    });
-    Ok(Task { stop, join })
+
+    pub fn sample(&mut self, stats: &T) -> Option<Tick<'_, T>>
+    where
+        T: Clone,
+    {
+        let value = stats.clone();
+        let last = self.last.take();
+        let (now, current) = self.last.insert((Instant::now(), value));
+        let (at, previous) = last?;
+        Some(Tick {
+            elapsed: now.duration_since(at),
+            previous,
+            current,
+        })
+    }
 }
 
-type Capture = Box<dyn FnMut(Tick) -> bool + Send>;
-
-#[must_use = "dropping the guard unregisters the callback"]
 #[derive(Debug)]
-pub struct Guard {
-    alive: Arc<AtomicBool>,
+pub struct Tick<'a, T> {
+    pub elapsed: Duration,
+    pub previous: T,
+    pub current: &'a T,
 }
 
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Handle {
-    slots: Weak<Mutex<Vec<Capture>>>,
-}
-
-impl Handle {
-    pub fn register_fn(&self, mut capture: impl FnMut(Tick) + Send + 'static) -> Guard {
-        let alive = Arc::new(AtomicBool::new(true));
-        let guard = Guard {
-            alive: alive.clone(),
-        };
-        if let Some(slots) = self.slots.upgrade() {
-            let mut slots = slots.lock().unwrap();
-            slots.push(Box::new(move |tick| {
-                if !alive.load(Ordering::Acquire) {
-                    return false;
-                }
-                capture(tick);
-                alive.load(Ordering::Acquire)
-            }));
-        }
-        guard
-    }
-
-    pub fn register_weak<T: Send + Sync + 'static>(
-        &self,
-        target: Weak<T>,
-        mut capture: impl FnMut(&T, Tick) + Send + 'static,
-    ) {
-        if let Some(slots) = self.slots.upgrade() {
-            let mut slots = slots.lock().unwrap();
-            slots.push(Box::new(move |tick| {
-                let Some(component) = target.upgrade() else {
-                    return false;
-                };
-                capture(&component, tick);
-                true
-            }));
-        }
-    }
-}
-
-#[must_use = "dropping the scheduler stops periodic collection"]
-#[derive(Debug)]
-pub struct Scheduler {
-    handle: Handle,
-    task: Task,
-}
-
-impl Scheduler {
-    pub fn spawn(period: Duration) -> Result<Self, Error> {
-        Self::spawn_on(&current_runtime()?, period)
-    }
-
-    pub fn spawn_on(runtime: &RuntimeHandle, period: Duration) -> Result<Self, Error> {
-        let slots = Arc::new(Mutex::new(Vec::<Capture>::new()));
-        let handle = Handle {
-            slots: Arc::downgrade(&slots),
-        };
-        let task = every_on(runtime, period, move |tick| {
-            let mut batch = {
-                let mut slots = slots.lock().unwrap();
-                std::mem::take(&mut *slots)
-            };
-            batch.retain_mut(|capture| capture(tick));
-            if !tick.is_final {
-                let mut slots = slots.lock().unwrap();
-                batch.append(&mut *slots);
-                *slots = batch;
-            }
-        })?;
-        Ok(Self { handle, task })
-    }
-
-    pub fn handle(&self) -> Handle {
-        self.handle.clone()
-    }
-
-    pub fn register_fn(&self, capture: impl FnMut(Tick) + Send + 'static) -> Guard {
-        self.handle.register_fn(capture)
-    }
-
-    pub fn register_weak<T: Send + Sync + 'static>(
-        &self,
-        target: Weak<T>,
-        capture: impl FnMut(&T, Tick) + Send + 'static,
-    ) {
-        self.handle.register_weak(target, capture);
-    }
-
-    pub async fn shutdown(self) -> Result<(), Error> {
-        self.task.shutdown().await
+impl<T> Tick<'_, T> {
+    pub fn delta<V: Clone + Into<u64>>(&self, field: impl Fn(&T) -> &V) -> u64 {
+        let current = field(self.current).clone().into();
+        let previous = field(&self.previous).clone().into();
+        current.wrapping_sub(previous)
     }
 }
